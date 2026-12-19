@@ -1,66 +1,260 @@
-# WorldData Core Test Suite
+# WorldData Core Test Suite (MultiLoader: Fabric, NeoForge)
 
-ATM_PACK V1: a repeatable, ops-count-driven synthetic workload for WorldData Core, timed against plain Minecraft (the Minecraft baseline beside the Core arm is sampled). Fabric, Minecraft 1.21.1, Java 21. Not a gameplay mod.
+ATM_PACK V2 live: a repeatable, ops-count-driven synthetic workload for WorldData Core 2.0, timed against plain Minecraft on the same coordinates, the same seed and the same op order. Fabric and NeoForge, Minecraft 1.21.1, Java 21. Not a gameplay mod.
 
 Full documentation: docs/index.html
 
-## Doc Link:
+## What a run does
 
-https://rohitvoxel.github.io/WorldData-Core-Test-Mod/
+Every op is a live, synchronous call on the owning thread: nothing is queued, nothing waits, no chunk is ever loaded by the test mod. The mix covers:
 
-## Download WorldData Core for testing:
+- point reads on a chunk result (`stateIdAt`, `blockAt`, `materialAt`, `waterAt`, `isPresent`, `isSubmerged`)
+- level block reads (`blocks().stateIdAt`, `batchStateIds`, `neighborMaskAt`, `probeBlockAt`, `adjacentBlockEntities`)
+- scans and matcher reads (`matchesAt`, `hasBlock`, `countBlocks`, `findBlocks`, `visitBlocks` with `BlockMatchers` presets, tag and block matchers), and `BlockMatcher.ofTag` / `ofBlock`
+- block lookup by id, name and tag, `hasTagAt` and the registry lookups
+- heights and columns (`heightmap().topY`, `column()`, `spatial().sampleGrid`), light (`light().read`), chunk and region snapshots, and the 3 x 3 neighborhood
+- chunk entry (`availability`, `peek`)
 
-https://www.curseforge.com/minecraft/mc-mods/worlddata-core
+Each op is paired with the closest Minecraft call. A Core run samples the Minecraft call beside it (one read in 32, one in 256 for heavy scans, with a per-action floor).
 
-## Layout
+Edit bursts: in the second half of the run, bursts of 64 block writes go through `Level.setBlock` into a sky arena (never through WorldData Core). Around every burst the Core arm polls `versions().regionHash`, `chunkVersion` and `collectChangedInBox`, the Minecraft arm rescans the same box. Right after each burst the test mod checks that the Core's live read, `MOTION_BLOCKING` height, fresh snapshot and neighborhood all equal Minecraft at once. The arena is restored when the run ends.
 
-- `benchmark-common/` - pure Java framework (plan, session, ledger, latency, reports). No Minecraft, Fabric or Core imports. It is packed into the mod jar with jar-in-jar.
-- `worlddata-test-suite/` - the one Loom mod (id `worlddata_core_test`): Minecraft reader and writer, the `/worlddatatest` commands, the run launcher, the client F3 block (client source set), and the WorldData Core integration in `net.worlddata.benchmark.coreintegration`.
+## Pacing
 
-## Quick start
+- `opsPerSec` 0 (the default): as many ops per tick as `tickMs` (1 to 5 ms, default 3) of server time allows.
+- `opsPerSec` above 0: that many ops per second, and the per-tick time budget does not apply, so a tick may spend more than 5 ms on ops. `run core 200000 4000` issues up to 4000 ops every second.
 
-1. Build WorldData Core (WorldData_Core_Fabric.zip) and copy `build/libs/worlddata_core-1.0.0.jar` to `worlddata-test-suite/libs/`.
-2. `./gradlew build` - the mod jar lands in `worlddata-test-suite/build/libs/`.
-3. Put both jars and Fabric API in `mods/`, or use `./gradlew :worlddata-test-suite:runClient` / `:worlddata-test-suite:runServer`.
-4. In a throwaway world: `/worlddatatest run [core|vanilla|auto] [ops] [opsPerSec] [tickMs] [seed] [thrash]` (alias `/wdtest`, permission level 2). The source is chosen per run, so Minecraft does not have to be restarted: `run core` reads through WorldData Core, `run vanilla` (or `minecraft`) reads through Minecraft only, `auto` and no word pick Core when it is installed. `opsPerSec` is the most ops sent in any one second; left out or 0 means no cap (as fast as the time budget allows). `thrash` is the number of thrash workers, 16 by default, up to 64. It runs in the dimension you run it from, vanilla or custom. Other commands: `stop`, `status`, `times`, `latency`, `apicoverage`, `captureaudit`, `sources`, `counts [chunk|section]`, `ramp [core|vanilla|auto] <targetMs> [options]` (alias `throttle`), `efficiency [auto|core|vanilla|minecraft] [options]`, the checks `coverage [radius]`, `verify [radius]` and `monitorcheck`, and the micro-bench `bench [compare] <api> [count] [mode]`.
+The test mod paces itself; WorldData Core 2.0 has no queue or budget of its own.
 
-Choosing the source: run the same ops and seed once with `run vanilla 200000` and once with `run core 200000` in the same game, then `times` compares them. A Minecraft run made while WorldData Core is installed still has Core doing its own tick work (chunk ingestion, cache upkeep), because Core is loaded; the report says so and marks that run in `times`. For a pure Minecraft baseline, take the Core jar out of `mods/`. `sources` explains the choices and shows what `auto` means in this game.
+## Commands explained simply
 
-Checks (they only read, never load a chunk, and refuse to run while a run is active; each writes a text report to `<game dir>/worlddata-core-test-reports/checks/`):
+In the game, `/worlddatatest help` shows this list and `/worlddatatest help <command>` explains one command. `/wdtest` is the short name. You need permission level 2 (an operator).
 
-- `coverage [radius]` (1 to 32, default 8): compares the chunks Minecraft holds around you with what WorldData Core serves live. A chunk Minecraft holds but Core does not serve is a gap; a chunk Core calls live that Minecraft dropped is a ghost. Disagreements are looked at again after 2 s and 10 s, so a delay and a real gap give different verdicts. Use it after changing render distance or moving fast.
-- `verify [radius]` (1 to 3, default 1): compares Core's derived layers with Minecraft over the loaded chunks around you: section emptiness, water at every block, the height of every column for all four height kinds (`WORLD_SURFACE`, `OCEAN_FLOOR`, `MOTION_BLOCKING`, `MOTION_BLOCKING_NO_LEAVES`) against a block scan that uses Minecraft's own heightmap predicates, the same four heights against Minecraft's own heightmaps (those four lines are only warnings), and block scans by name and by tag against a count made from Minecraft. Run it when the world is quiet.
-- `monitorcheck`: switches the Core API monitor on for a moment and checks that it counts exactly what this mod calls, tells the calls apart from nested ones, flags repeated reads, scales sampled callers to the exact total and stops when switched off. It also reports whether the loader mapped this mod's class to its mod id; if not, the monitor falls back to class names. It restores the monitor's state afterwards and clears its counters.
+How to read a command: a word in `[brackets]` is optional, a word in `<angle brackets>` is required. You can stop typing after any option and the rest use their defaults. The options go in the order shown, so to set the third option you must also type the first two. Press Tab in the game to see the allowed words.
 
-Micro-bench (`bench [compare] <api> [count] [mode]`): one timed burst of a single Core read on the server thread, with the closest Minecraft read beside it when you say `compare`. It never loads a chunk, refuses to run while a run is active, and writes a text report to `<game dir>/worlddata-core-test-reports/bench/<api>[-compare]-<time>.txt` (chat only says it was written; the exact location is in the server log, like the other reports).
+Which command do I want?
 
-- `api`: the point reads `stateIdAt`, `blockAt`, `materialAt`, `waterAt`, `isPresent`, `matchesAt` and the two scans `hasBlock` and `countBlocks`, which each scan one whole chunk for `minecraft:stone`. Light is not benched.
-- `count`: 100,000 by default for a point read, 10,000 for `hasBlock`, 1,000 for `countBlocks`, clamped to 1,000,000, 200,000 and 50,000. A point read takes tens of nanoseconds, so the default burst lasts milliseconds; raise the count for a longer window. Each pass stops at 4 s so a slow call cannot trip the server watchdog, and the report says so.
-- `mode`: `fixed` (default) cycles 64 positions around you inside your own chunk; `random` draws 65,536 seeded positions across the chunks within 32 blocks of you, y within 16 of you; `acquire` is `random` with the Core chunk lookup (`WDC.requests().chunk`) inside every call. In `fixed` and `random` each chunk result is resolved once before the timed loop, so the numbers are the API alone.
-- `compare` reads the same positions in the same order through Minecraft: `ServerLevel.getBlockState` for the point reads (plus `Block.getId`, a fluid check, `isAir`, `is(Blocks.STONE)` or a tag classification, as the API needs) and `LevelChunkSection.getBlockState` over the non-empty sections of one pre-resolved chunk for the scans. Minecraft looks the chunk up itself on every call; use `acquire` for the Core to do the same. For the APIs whose values are comparable (`waterAt`, `isPresent`, `matchesAt`, `hasBlock`, `countBlocks`) the report also says whether both sides read the same values.
-- What is timed: a first pass without any per-call timer gives wall time and ops/s; a second pass times every call for min / p50 / p99 / max (a bounded buffer of at most 1,000,000 samples). The report prints the clock's own cost per timed call, which is inside the latency numbers and not subtracted. 50,000 warm-up calls (16 and 8 for the scans) per side are not counted.
-- Positions are always LIVE: `fixed` refuses with the chunk and its Core status when your own chunk is not LIVE in the Core (and loaded in Minecraft for `compare`); `random` and `acquire` skip chunks that are not, report how many, and refuse only when none is usable.
-- The numbers come from this micro-bench, not from pack TPS or MSPT.
+- How fast is WorldData Core? `ramp` (operations per second) or `efficiency mix` (operations per millisecond).
+- A full test, Core against Minecraft: `run core`, then `run vanilla`, then `times`.
+- Does the Core show the same blocks as Minecraft? `counts`, `verify`, `coverage`.
+- The speed of one call: `bench compare stateIdAt`.
+- The speed of every Core API: `apis`.
+- Stop what is running: `stop`.
 
-Without the Core jar the build fails only inside the `coreintegration` package. The op mix uses the Core's block lookup by tag, name and state id, `hasTagAt` and `WDC.blocks()`, so build against a Core that has them (the latest Core zips).
+### `/worlddatatest run [source] [ops] [opsPerSec] [tickMs] [seed] [thrash]`
 
-Report and counts file locations are written to the server log, not to chat.
+The big test. It does a fixed number of operations (reading blocks, heights, light, snapshots and so on) in the world you stand in and writes a report. Run it once with core and once with vanilla, then use times to compare them.
 
-Every report starts with one line saying the numbers come from WorldData Core Test, a dedicated benchmark mod running a synthetic workload, and are not a guarantee of TPS or MSPT in any modpack. `report.md` is the short report (header, time to finish, outcomes, WorldData Core vs Minecraft, latency, force-load waves, block writes); batches, phases, thrash workers, lag probes, allocation and the block-write check are in `report.json`. `captureaudit` shows the block-write check on demand.
+- `source`: who does the work: core = WorldData Core, vanilla = plain Minecraft, auto = core if it is installed, otherwise vanilla. Default auto.
+- `ops`: how many operations in total, 1,000 to 1,000,000,000. Default 200,000. More means a longer run and steadier numbers.
+- `opsPerSec`: speed limit in operations per second. 0 means no limit. Default 0.
+- `tickMs`: used only when opsPerSec is 0: how many milliseconds of every server tick the test may use, 1 to 5. Default 3. Higher finishes sooner but the game lags more.
+- `seed`: a number that decides which positions are read and in what order. Same seed means the same work. Default 12345. Use the same seed for the core run and the vanilla run.
+- `thrash`: how many overlapping read lanes are used in the middle of the run, 16 to 64. Default 16. Higher means heavier read pressure.
 
-`ramp` raises ops per second step by step until MSPT stays above `targetMs + overMs` for a hold window; `efficiency` counts useful ops per ms inside a fixed window of op time per tick. Both only read, run in a stable area on either arm, and have no gates. See `docs/index.html`.
+Example: `/worlddatatest run core   then   /worlddatatest run vanilla   then   /worlddatatest times`
 
-Ramp and efficiency syntax. Options are positional or `key=value`; the source defaults to `auto` (Core when installed).
+Note: It writes blocks in a sky arena and puts them back at the end. Use a throwaway world.
 
-- `ramp|throttle [core|vanilla|minecraft|auto] <targetMs> [seed overMs holdTicks startOps stepOps tickIssueMs stepSeconds maxOps maxMinutes packBaselineMs coreBudgetMs]` plus `arm=`, `thrash=` and `note=`. Defaults: overMs 10, holdTicks 100, start 100 ops/s, +100 ops/s every second, 5,000,000 ops at most, 60 minutes at most.
-- `efficiency [core|vanilla|minecraft|auto] [windowMs ticks seed coreBudgetMs safetyMs holdTicks warmup]` plus `thrash=` and `note=`. Defaults: 1 ms window, 300 ticks, 60 warm-up ticks.
+### `/worlddatatest ramp [source] [startOps] [tickMs]`
 
-Run limits: `ops` 1,000 to 1,000,000,000 (default 200,000), `opsPerSec` 0 (no cap, the default) to 1,000,000,000, `tickMs` 1 to 5 (default 3), `thrash` 16 (default) to 64.
+The top-speed test. It asks for more and more operations per second until the source cannot keep up, and reports the highest speed it held in ops per second. Alias: throttle.
 
-The test mod never parks the server thread: force-load waves add tickets and poll readiness once per tick, and the Minecraft baseline beside the Core arm is sampled (one read in 32, one in 256 for scans, with a per-action floor), see `docs/index.html`.
+- `source`: both = WorldData Core first, then Minecraft (default), core = only the Core, minecraft = only plain Minecraft.
+- `startOps`: the first speed to try, in operations per second, 100 to 1,000,000. Default 2,000. The speed then grows 1.5 times every second.
+- `tickMs`: the most milliseconds of each server tick spent on operations, 5 to 100. Default 40. Lower keeps the game smoother but lowers the top speed it can show.
+
+Example: `/worlddatatest ramp   or   /worlddatatest ramp core 50000 20`
+
+Note: Stand still in a loaded area while it runs. It only reads.
+
+### `/worlddatatest efficiency [scope] [source] [windowMs] [windows]`
+
+How many useful operations fit into one millisecond of server time. Useful means the call returned data.
+
+- `scope`: what to measure: all = the mixed workload and then every group one by one, about 3.5 minutes (default), mix = only the mixed workload, about 16 seconds, or one group such as point, blocks, filter, matcher, lookup, heights, light, snapshot, neighborhood or chunk.
+- `source`: both = Core and Minecraft on alternating ticks (default), core, or minecraft.
+- `windowMs`: how long one measuring window is, 0.1 to 5 milliseconds. Default 1.
+- `windows`: how many windows are measured, 5 to 2000. Default 40. More means steadier numbers.
+
+Example: `/worlddatatest efficiency mix`
+
+Note: Stand still in a loaded area while it runs. It only reads.
+
+### `/worlddatatest bench [compare] <api> [count] [mode]`
+
+A quick timing of one WorldData Core call repeated many times.
+
+- `compare`: write the word compare first to time the same read in plain Minecraft as well.
+- `api`: which call to time: stateIdAt, blockAt, materialAt, waterAt, isPresent, matchesAt, hasBlock or countBlocks.
+- `count`: how many calls. Each api has its own default: 100,000 for the point reads, 10,000 for hasBlock, 1,000 for countBlocks.
+- `mode`: fixed = the same position again and again (default), random = positions spread out, lookup = look the chunk up again on every call.
+
+Example: `/worlddatatest bench compare stateIdAt`
+
+Note: It needs WorldData Core to be installed.
+
+### `/worlddatatest apis [what] [source] [ms]`
+
+Times every WorldData Core API around the spot where you stand and writes a speed table, next to plain Minecraft where the test has an equivalent.
+
+- `what`: `all` (default), one group (`air`, `light`, `matchers`, `blocks`, `chunk`, `versions`, `spatial`, `search`, `rays`, `maps`, `acoustics`, `environment`, `world`, `terrain`, `network`, `structures`, `blockentities`, `async`, `physics`, `navigation`, `machines`, `locate`, `region`) or one API name. Press Tab for the names.
+- `source`: `both` (default), `core` or `minecraft`.
+- `ms`: milliseconds of calls measured per API and source, 5 to 1000, default 50.
+
+Examples: `/worlddatatest apis`, `/worlddatatest apis spatial core 200`, `/worlddatatest apis raycast`
+
+The report (`checks/api-speed-*.txt`) gives ops per second, mean ns per call, p50 and p99 for both sides and how many times more calls per second the Core made. `p50` and `p99` of very fast calls are batch averages. A call that throws is listed as failed with its message and the test goes on.
+
+The `physics`, `navigation`, `machines` and `locate` groups need a WorldData Core jar that has the Phase 5A and 5B APIs, so rebuild the Core and replace the jar in `libs/`.
+
+- Fluid calls use the nearest surface water within one chunk of you. Without water they only measure an empty answer, and the report says so.
+- `locateBiomeAsync` and `locateStructureAsync` run in the background: `ns` is only the server thread time to start them, and the report lists how long the answer took. Minecraft's biome search runs on the server thread. There is no Minecraft side for structures, because Minecraft's structure search loads chunks.
+- `findWorkTargetsIdle` measures the check when nothing changed, `findWorkTargetsChanged` forces the scan. The Minecraft side scans every time.
+
+Note: Stand still in a loaded area. It reads blocks and also asks the Core to invalidate its cache for your chunk. The cost of search calls depends on what is around you (for example `findFluidDrainOrder` away from water only measures the early return). The Minecraft column is a plain loop, not an optimised one, and some calls do not return exactly the same thing, so read the ratio as a guide.
+
+### `/worlddatatest counts [chunk|section|area [radius]]`
+
+Compares what WorldData Core says about the spot where you stand with what Minecraft says: block ids, block counts, heights, light and versions. It never loads chunks and never changes anything.
+
+- `chunk`: your chunk (default).
+- `section`: the 16 x 16 x 16 piece you stand in.
+- `area [radius]`: the chunks around you, radius 1 to 3, default 1. area2 and area3 also work.
+
+Example: `/worlddatatest counts   or   /worlddatatest counts area 2`
+
+Note: It needs WorldData Core to be installed.
+
+### `/worlddatatest counts watch <seconds> [scope] [every] [churn]`
+
+The same comparison, repeated while you walk around or build. Use it to see whether the Core keeps up with a world that changes.
+
+- `seconds`: how long to watch, 5 to 600.
+- `scope`: chunk (default), section, area, area2 or area3. The watched chunks follow you.
+- `every`: take a sample every this many ticks, 1 to 200. Default 1.
+- `churn`: extra block writes per tick into a sky arena of the watched chunks, 0 to 512. Default 0. They are put back at the end.
+
+Example: `/worlddatatest counts watch 60 chunk 1 64`
+
+Note: With churn above 0 it writes blocks. Use a throwaway world.
+
+### `/worlddatatest coverage [radius]`
+
+Checks that WorldData Core serves exactly the chunks Minecraft has loaded around you. Any missing or extra chunk is a failure.
+
+- `radius`: how many chunks around you to check, 1 to 32. Default 8.
+
+Example: `/worlddatatest coverage`
+
+Note: It needs WorldData Core to be installed. It only reads.
+
+### `/worlddatatest verify [radius]`
+
+Checks the Core against Minecraft: empty sections, water, heights, block scans, snapshots, neighborhood and light.
+
+- `radius`: how many chunks around you to check, 1 to 3. Default 1.
+
+Example: `/worlddatatest verify`
+
+Note: It needs WorldData Core to be installed. Run it when the world is quiet. It only reads.
+
+### `/worlddatatest monitorcheck`
+
+Checks that the Core's own API monitor counts exactly the calls this test mod makes.
+
+Example: `/worlddatatest monitorcheck`
+
+Note: It needs WorldData Core to be installed.
+
+### `/worlddatatest stop`
+
+Ends the running test early. The report is written at the start of the next tick.
+
+Example: `/worlddatatest stop`
+
+### `/worlddatatest status`
+
+Shows how far the running test is, with the current operations per second.
+
+Example: `/worlddatatest status`
+
+### `/worlddatatest times`
+
+Compares the saved core run and the saved vanilla run: time to finish and operations per second side by side.
+
+Example: `/worlddatatest times`
+
+Note: Run both sources with run first.
+
+### `/worlddatatest latency`
+
+Shows how long each call takes (p50 is the typical call, p99 is the slow end), Core against Minecraft.
+
+Example: `/worlddatatest latency`
+
+Note: Run both sources with run first.
+
+### `/worlddatatest apicoverage`
+
+Shows which APIs each side used during the saved runs.
+
+Example: `/worlddatatest apicoverage`
+
+### `/worlddatatest spikes`
+
+Shows the slowest server ticks of the current or last run: a side observation of what the run itself cost.
+
+Example: `/worlddatatest spikes`
+
+### `/worlddatatest edits`
+
+Shows how the checks after the block-edit bursts of a run came out so far.
+
+Example: `/worlddatatest edits`
+
+### `/worlddatatest sources`
+
+Explains what source auto means right now: whether WorldData Core is installed and ready.
+
+Example: `/worlddatatest sources`
+
+### `/worlddatatest help [command]`
+
+Shows this help. With a command name it explains that command and each of its options.
+
+- `command`: one of the commands above, for example ramp or counts watch.
+
+Example: `/worlddatatest help ramp`
+
+## Commands (technical reference)
+
+`run`, `stop`, `status`, `times`, `latency`, `apicoverage`, `spikes`, `edits`, `sources`, the checks `coverage [radius]`, `verify [radius]`, `monitorcheck` and `counts`, the speed tests `efficiency` and `ramp` (alias `throttle`), the micro-bench `bench [compare] <api> [count] [mode]`, and `apis [what] [source] [ms]` for the speed of every Core API.
+
+- `spikes`: the worst ticks of the run so far (or the last run), with when they happened, the phase, how many ops had completed, how long the tick took and how much of it was the test mod.
+- `edits`: the edit-burst check so far.
+- `coverage [radius]` (1 to 32, default 8): chunks Minecraft holds against chunks the Core serves live. Any gap or ghost is a failure, there is no catch-up delay in 2.0.
+- `verify [radius]` (1 to 3, default 1): section emptiness, water, heights, block scans by name and tag, plus snapshot, neighborhood and light against Minecraft. Run it when the world is quiet.
+- `monitorcheck`: checks the Core API monitor counts exactly what this mod calls.
+- `counts [chunk|section|area [radius]]`: one sample at your feet. It compares Minecraft's own section data with the Core's chunk read position by position, then four whole-area block id histograms from four Core paths (chunk read, composition, `countBlocksByName` or `scanBox`, snapshot), section emptiness, the four height kinds, light and the Core chunk and section versions. It also lists the block below your feet, at your feet and at your head and the light at your position. `section` is the 16 x 16 x 16 section at your feet, `area` is the chunks within `radius` (1 to 3, default 1) of yours. Chunks are never loaded.
+- `counts watch <seconds> [scope] [every] [churn]`: the same comparison repeated for 5 to 600 seconds while you move and the world changes. `scope` is `chunk` (default), `section`, `area`, `area2` or `area3`, and the watched chunks follow you. A sample is taken at the start of every `every`-th tick (1 to 200, default 1), after the writes of that tick. The report says how many samples saw changed sections, whether the Core's section versions moved with every real block change, whether the Core and Minecraft agreed on which chunks are loaded while you moved, and warns when nothing changed, because a quiet world proves little. `churn` (0 to 512, default 0) writes that many blocks per tick into the sky arena of the watched chunks and restores them at the end; it needs `chunk` or `area`. Use churn in a throwaway world.
+- `efficiency [scope] [source] [windowMs] [windows]`: how many useful operations fit in a fixed window of server thread time. `scope` is `all` (default: the mixed workload, then every API one by one, about 3.5 minutes with both sources), `mix` (about 16 seconds), or one family: `point`, `blocks`, `filter`, `matcher`, `lookup`, `heights`, `light`, `snapshot`, `neighborhood` or `chunk`. `source` is `both` (default: Core and Minecraft in alternating ticks on the same positions in the same order), `core` or `minecraft`. `windowMs` is the window in milliseconds (0.1 to 5, default 1) and `windows` the measured windows per API (5 to 2000, default 40; the mixed workload gets four times as many, and two warm-up windows per API are not counted). Each window starts at the beginning of a tick and issues ops from a pre-planned list until the window is used up. An op is useful when it returned data; ops on chunks that are not loaded, unavailable data and failed calls are counted apart. The report gives useful ops per ms, p10 / p50 / p90 per window and ns per op for the mix, for every family and for every API, with the Core against Minecraft ratio. Stand still in a loaded area while it runs.
+- `ramp [source] [startOps] [tickMs]` (alias `throttle`): how many operations per second a source can sustain. The requested rate starts at `startOps` (100 to 1,000,000, default 2,000) and grows 1.5 times every second. A step keeps up when the achieved rate is at least 90 % of the requested rate; a source is saturated after three steps in a row that do not keep up. `source` is `both` (default: Core first, then Minecraft on the same positions in the same order), `core` or `minecraft`; `tickMs` (5 to 100, default 40) is the most time of one tick spent issuing ops, and ops that do not fit are dropped and counted. The report gives max sustained ops/s with the useful ops per ms of issue time and ns per op at that step, the peak ops/s, a step table and the Core against Minecraft ratio. A rate that ended at the cap, at `stop` or at the 10 minute limit is a lower bound. Stand still in a loaded area while it runs.
+- `counts`, `counts watch`, `efficiency` and `ramp` write their report to `<game dir>/worlddata-core-test-reports/checks/` as `counts-<time>.txt`, `counts-watch-<time>.txt`, `efficiency-<time>.txt` and `ramp-<time>.txt`. The chat shows the verdict and the failing lines only; the file location is in the server log.
+- `bench`: `fixed` (default), `random`, or `lookup` (random with the Core chunk lookup inside every call). The api list is `stateIdAt`, `blockAt`, `materialAt`, `waterAt`, `isPresent`, `matchesAt`, `hasBlock`, `countBlocks`.
+
+Run limits: `ops` 1,000 to 1,000,000,000 (default 200,000), `opsPerSec` 0 to 1,000,000,000, `tickMs` 1 to 5, `thrash` 16 (default) to 64. Thrash lanes are deterministic lanes on the owning thread that read overlapping coordinates; there are no worker threads, because WorldData Core 2.0 reads are owning-thread only.
+
+## Reports
+
+Every report starts with one line saying the numbers come from WorldData Core Test, a dedicated benchmark mod running a synthetic workload, and show how fast the calls run in this test, not how a modpack will perform. Files go to `<game dir>/worlddata-core-test-reports/<run id>/`: `report.md`, `report.json`, `report.csv`, `latency.csv`, `curve.csv` and `spikes.csv`. The report leads with speed: the time to finish, ops per second average and peak, ops per ms of server tick time and the p50 / p99 latency of every call with Core and Minecraft side by side. Server tick time mean / p95 / p99 / max is context only, followed by a slow ticks section, the checks verdict, outcomes, the paired Core vs Minecraft table, per-call latency, the edit-burst section and the thrash lanes.
+
+Slow ticks (a side observation, not the result): a spike is a tick over 50 ms. The report lists the 10 worst ticks and the episodes (consecutive slow ticks) with the time since the run started, the phase, the completed ops, the tick time, the share that was the test mod's own work, and whether an edit burst ran in that tick.
+
+A run fails its checks when any op throws (for example an owning-thread error), when a region token, chunk version or changed-chunk report misses an edit, when a read, height, snapshot or neighborhood disagrees with Minecraft right after a burst, or when overlapping lane reads disagree inside one tick. `UNLOADED` ops (the chunk was not loaded by Minecraft) are counted and shown but are not failures.
+
+Report locations are written to the server log, not to chat.
 
 ## Credits and license
 
-Author: Rohit_1597, the same author as WorldData Core. MIT, see `LICENSE.txt`.
-
-Store page text for Modrinth and CurseForge: `store_description.md`.
+Author: Rohit_1597, the same author as WorldData Core. MIT, see `LICENSE`.

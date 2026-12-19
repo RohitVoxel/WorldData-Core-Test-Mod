@@ -1,28 +1,118 @@
 plugins {
-    id 'net.neoforged.moddev' version '2.0.148' apply false
-    id 'maven-publish'
+    id 'java-library'
+    id 'net.neoforged.moddev' version "${moddevgradle_version}"
 }
 
-subprojects {
-    apply plugin: 'java'
+evaluationDependsOn(':benchmark-common')
 
-    group = project.maven_group
-    version = project.mod_version
+base {
+    archivesName = "${archives_base_name}-neoforge"
+}
 
-    java {
-        toolchain.languageVersion = JavaLanguageVersion.of(21)
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(21)
+}
+
+apply from: rootProject.file('gradle/core-mod.gradle')
+
+def vanillaOnly = rootProject.hasProperty("vanillaOnly") && rootProject.property("vanillaOnly").toString().toBoolean()
+def core = vanillaOnly ? null : findCore('neoforge')
+def withCore = core != null
+
+if (withCore) {
+    logger.lifecycle("WorldData Core ${core.version} (mod id ${coreModId}): using ${core.file}")
+} else if (vanillaOnly) {
+    logger.lifecycle("vanillaOnly=true: building the Minecraft-only test mod, no WorldData Core calls are compiled in")
+} else {
+    logger.lifecycle("No NeoForge jar with the mod id ${coreModId} found in libs/: building the Minecraft-only test mod. Put the WorldData Core ${rootProject.core_version} NeoForge jar into libs/ (any file name) and rebuild to test the Core")
+}
+
+configurations {
+    commonJava {
+        canBeResolved = true
+        canBeConsumed = false
+    }
+    commonResources {
+        canBeResolved = true
+        canBeConsumed = false
+    }
+}
+
+neoForge {
+    version = project.neo_version
+
+    runs {
+        client {
+            client()
+        }
+
+        server {
+            server()
+            programArgument '--nogui'
+        }
     }
 
-    tasks.withType(JavaCompile).configureEach {
-        options.encoding = 'UTF-8'
-        options.release = 21
+    mods {
+        "${project.mod_id}" {
+            sourceSet sourceSets.main
+        }
     }
+}
 
-    repositories {
-        mavenCentral()
+dependencies {
+    implementation project(':benchmark-common')
+
+    commonJava project(path: ':common', configuration: 'commonJava')
+    commonResources project(path: ':common', configuration: 'commonResources')
+
+    if (withCore) {
+        implementation files(core.file)
     }
+}
 
-    test {
-        useJUnitPlatform()
+tasks.named('compileJava', JavaCompile) {
+    dependsOn(configurations.commonJava)
+    source(configurations.commonJava)
+    if (!withCore) {
+        exclude { element ->
+            String path = element.relativePath.pathString
+            path.contains("/coreintegration/") || path.contains("/corecheck/")
+        }
+    }
+}
+
+tasks.named('processResources') {
+    dependsOn(configurations.commonResources)
+    from(configurations.commonResources)
+}
+
+var generateModMetadata = tasks.register("generateModMetadata", ProcessResources) {
+    var replaceProperties = [
+            minecraft_version_range: project.minecraft_version_range,
+            neo_version_range      : project.neo_version_range,
+            loader_version_range   : project.loader_version_range,
+            mod_id                 : project.mod_id,
+            mod_name               : project.mod_name,
+            mod_license            : project.mod_license,
+            mod_version            : project.mod_version,
+    ]
+    inputs.properties replaceProperties
+    expand replaceProperties
+    from "src/main/templates"
+    into "build/generated/sources/modMetadata"
+}
+
+sourceSets.main.resources.srcDir generateModMetadata
+neoForge.ideSyncTask generateModMetadata
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}
+
+jar {
+    from project(':benchmark-common').sourceSets.main.output
+    from(rootProject.file("LICENSE")) {
+        rename { "${it}_${project.mod_id}" }
     }
 }

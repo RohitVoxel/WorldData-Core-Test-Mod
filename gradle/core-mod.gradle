@@ -1,0 +1,104 @@
+import groovy.json.JsonSlurper
+import java.util.regex.Matcher
+import java.util.regex.Pattern
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+
+ext.coreModId = 'worlddata_core'
+
+ext.readModIdAndVersion = { File jar, String loader ->
+    ZipFile zip = null
+    try {
+        zip = new ZipFile(jar)
+        if (loader == 'fabric') {
+            ZipEntry fabricEntry = zip.getEntry('fabric.mod.json')
+            if (fabricEntry == null) return null
+            def json = new JsonSlurper().parseText(zip.getInputStream(fabricEntry).getText('UTF-8'))
+            if (!(json instanceof Map) || json.id == null) return null
+            return [id: String.valueOf(json.id), version: String.valueOf(json.version)]
+        }
+        String path = 'META-INF/neoforge.mods.toml'
+        ZipEntry tomlEntry = zip.getEntry(path)
+        if (tomlEntry == null) return null
+        String id = null
+        String version = null
+        boolean inMods = false
+        Pattern table = Pattern.compile('^\\s*\\[\\[\\s*([^\\]\\s]+)\\s*\\]\\]')
+        Pattern idLine = Pattern.compile('^\\s*modId\\s*=\\s*["\']([^"\']+)["\']')
+        Pattern versionLine = Pattern.compile('^\\s*version\\s*=\\s*["\']([^"\']+)["\']')
+        for (String line : zip.getInputStream(tomlEntry).getText('UTF-8').readLines()) {
+            Matcher header = table.matcher(line)
+            if (header.find()) {
+                if (inMods) break
+                inMods = header.group(1) == 'mods'
+                continue
+            }
+            if (!inMods) continue
+            Matcher idMatch = idLine.matcher(line)
+            if (id == null && idMatch.find()) id = idMatch.group(1)
+            Matcher versionMatch = versionLine.matcher(line)
+            if (version == null && versionMatch.find()) version = versionMatch.group(1)
+        }
+        if (id == null) return null
+        return [id: id, version: version == null ? '' : version]
+    } catch (Exception unreadable) {
+        return null
+    } finally {
+        if (zip != null) zip.close()
+    }
+}
+
+ext.isCoreJar = { File jar, String loader ->
+    String lower = jar.name.toLowerCase(Locale.ROOT)
+    if (!jar.isFile() || !lower.endsWith('.jar')) return null
+    if (lower.endsWith('-sources.jar') || lower.endsWith('-javadoc.jar') || lower.endsWith('-dev.jar')) return null
+    def info = readModIdAndVersion(jar, loader)
+    if (info == null || info.id != coreModId) return null
+    return info
+}
+
+ext.versionParts = { String text ->
+    List<Integer> parts = []
+    for (String piece : text.split('[^0-9]+')) if (!piece.isEmpty()) parts.add(Integer.parseInt(piece))
+    return parts
+}
+
+ext.newerVersion = { String first, String second ->
+    List<Integer> a = versionParts(first)
+    List<Integer> b = versionParts(second)
+    for (int i = 0; i < Math.max(a.size(), b.size()); i++) {
+        int x = i < a.size() ? a.get(i) : 0
+        int y = i < b.size() ? b.get(i) : 0
+        if (x != y) return x > y
+    }
+    return false
+}
+
+ext.findCore = { String loader ->
+    List<File> candidates = []
+    def explicit = rootProject.findProperty('coreJar')
+    if (explicit != null) {
+        File given = new File(explicit.toString())
+        if (!given.isAbsolute()) given = rootProject.file(explicit.toString())
+        candidates.add(given)
+    } else {
+        File libs = rootProject.file('libs')
+        File[] listed = libs.isDirectory() ? libs.listFiles() : new File[0]
+        for (File file : listed) candidates.add(file)
+    }
+    Map best = null
+    for (File jar : candidates) {
+        def info = isCoreJar(jar, loader)
+        if (info == null) {
+            if (explicit != null) throw new GradleException("-PcoreJar=${jar} is not a ${loader} jar with the mod id ${coreModId}")
+            for (String other : ['fabric', 'neoforge']) {
+                if (other == loader) continue
+                def foreign = isCoreJar(jar, other)
+                if (foreign != null) logger.lifecycle("Ignoring ${jar.name}: it is WorldData Core ${foreign.version} for ${other}, this build is for ${loader}")
+            }
+            continue
+        }
+        if (best == null || newerVersion(info.version, best.version)) best = [file: jar, version: info.version]
+    }
+    return best
+}

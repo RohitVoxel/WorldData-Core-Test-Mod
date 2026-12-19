@@ -1,46 +1,100 @@
 plugins {
-    id 'fabric-loom' version "${loom_version}" apply false
-    id 'maven-publish'
+    id 'fabric-loom' version "${loom_version}"
 }
 
-subprojects {
-    apply plugin: 'java'
+base {
+    archivesName = "${archives_base_name}-fabric"
+}
 
-    group = project.maven_group
-    version = project.mod_version
+apply from: rootProject.file('gradle/core-mod.gradle')
 
-    java {
-        sourceCompatibility = JavaVersion.VERSION_21
-        targetCompatibility = JavaVersion.VERSION_21
+def vanillaOnly = rootProject.hasProperty("vanillaOnly") && rootProject.property("vanillaOnly").toString().toBoolean()
+def core = vanillaOnly ? null : findCore('fabric')
+def withCore = core != null
+
+if (withCore) {
+    logger.lifecycle("WorldData Core ${core.version} (mod id ${coreModId}): using ${core.file}")
+} else if (vanillaOnly) {
+    logger.lifecycle("vanillaOnly=true: building the Minecraft-only test mod, no WorldData Core calls are compiled in")
+} else {
+    logger.lifecycle("No Fabric jar with the mod id ${coreModId} found in libs/: building the Minecraft-only test mod. Put the WorldData Core ${rootProject.core_version} Fabric jar into libs/ (any file name) and rebuild to test the Core")
+}
+
+configurations {
+    commonJava {
+        canBeResolved = true
+        canBeConsumed = false
     }
-
-    tasks.withType(JavaCompile).configureEach {
-        it.options.release = 21
+    commonResources {
+        canBeResolved = true
+        canBeConsumed = false
     }
+}
 
-    repositories {
-        mavenCentral()
-        maven {
-            name = "Modrinth"
-            url = "https://api.modrinth.com/maven"
-            content {
-                includeGroup "maven.modrinth"
-            }
+loom {
+    mods {
+        "${project.mod_id}" {
+            sourceSet sourceSets.main
         }
     }
+}
 
-    test {
-        useJUnitPlatform()
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    mappings loom.officialMojangMappings()
+    modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+
+    implementation project(':benchmark-common')
+    include project(':benchmark-common')
+
+    commonJava project(path: ':common', configuration: 'commonJava')
+    commonResources project(path: ':common', configuration: 'commonResources')
+
+    if (withCore) {
+        modImplementation files(core.file)
     }
+}
 
-    processResources {
-        inputs.property "version", project.version
-
-        filesMatching("fabric.mod.json") {
-            expand "version": project.version,
-                    "loader_version": rootProject.loader_version,
-                    "minecraft_version": rootProject.minecraft_version,
-                    "fabric_api_version": rootProject.fabric_api_version
+tasks.named('compileJava', JavaCompile) {
+    dependsOn(configurations.commonJava)
+    source(configurations.commonJava)
+    if (!withCore) {
+        exclude { element ->
+            String path = element.relativePath.pathString
+            path.contains("/coreintegration/") || path.contains("/corecheck/")
         }
+    }
+}
+
+processResources {
+    dependsOn(configurations.commonResources)
+    from(configurations.commonResources)
+    inputs.property "version", project.version
+
+    filesMatching("fabric.mod.json") {
+        expand "version": project.version,
+                "loader_version": project.loader_version,
+                "minecraft_version": project.minecraft_version
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+jar {
+    from(rootProject.file("LICENSE")) {
+        rename { "${it}_${project.mod_id}" }
     }
 }

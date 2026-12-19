@@ -1,0 +1,77 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev' version "${moddevgradle_version}"
+}
+
+base {
+    archivesName = "${archives_base_name}-common"
+}
+
+apply from: rootProject.file('gradle/core-mod.gradle')
+
+def vanillaOnly = rootProject.hasProperty("vanillaOnly") && rootProject.property("vanillaOnly").toString().toBoolean()
+def core = vanillaOnly ? null : findCore('neoforge')
+def withCore = core != null
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(21)
+}
+
+neoForge {
+    neoFormVersion = project.neo_form_version
+}
+
+repositories {
+    mavenCentral()
+    exclusiveContent {
+        forRepository {
+            maven {
+                name = 'Sponge'
+                url = uri('https://repo.spongepowered.org/repository/maven-public')
+            }
+        }
+        filter {
+            includeGroupAndSubgroups('org.spongepowered')
+        }
+    }
+}
+
+dependencies {
+    implementation project(':benchmark-common')
+    compileOnly('org.spongepowered:mixin:0.8.5') {
+        transitive = false
+    }
+    if (withCore) {
+        compileOnly files(core.file)
+    }
+}
+
+tasks.named('compileJava', JavaCompile) {
+    if (!withCore) {
+        exclude { element ->
+            String path = element.relativePath.pathString
+            path.contains("/coreintegration/") || path.contains("/corecheck/")
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}
+
+configurations {
+    commonJava {
+        canBeResolved = false
+        canBeConsumed = true
+    }
+    commonResources {
+        canBeResolved = false
+        canBeConsumed = true
+    }
+}
+
+artifacts {
+    commonJava sourceSets.main.java.sourceDirectories.singleFile
+    commonResources sourceSets.main.resources.sourceDirectories.singleFile
+}

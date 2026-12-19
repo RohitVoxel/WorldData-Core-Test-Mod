@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "worlddata_core_test",
+  "version": "${version}",
+  "name": "WorldData Core Test",
+  "description": "WorldData Core Test (WDCT) is the test and benchmark mod for WorldData Core 2.0. It runs a repeatable synthetic workload (ATM_PACK V2 live) against the Core's live read APIs on the owning thread, times it against plain Minecraft with the same coordinates and seed, measures how many operations per second and per millisecond each side can do (run, efficiency, ramp, bench), and checks version counters, heights, snapshots and neighborhoods against Minecraft after controlled edit bursts. One launch can run on either the Core or plain Minecraft. Not a gameplay mod: use a throwaway world. Reports are written to the game folder.",
+  "authors": [
+    "Rohit_1597"
+  ],
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "net.worlddata.benchmark.testsuite.WorldDataPack"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=${loader_version}",
+    "minecraft": "${minecraft_version}",
+    "java": ">=21",
+    "fabric-api": "*"
+  },
+  "recommends": {
+    "worlddata_core": ">=2.0.0"
+  },
+  "mixins": [
+    {
+      "config": "worlddata_core_test.client.mixins.json",
+      "environment": "client"
+    }
+  ],
+  "license": "MIT",
+  "icon": "assets/worlddata_core_test/icon.png"
+}
